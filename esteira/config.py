@@ -16,6 +16,9 @@ NIMBUS_SISTEMAS_URL = os.environ.get("NIMBUS_SISTEMAS_URL", "http://127.0.0.1:81
 NIMBUS_DIRETORIO_URL = os.environ.get("NIMBUS_DIRETORIO_URL", "http://127.0.0.1:8765/mcp")
 CAMINHO_POLITICA = RAIZ / "dados" / "politica.json"
 PASTA_VAR = RAIZ / "var"
+# Pedidos e trilha de auditoria.
 CAMINHO_BANCO = Path(os.environ.get("ESTEIRA_BANCO", PASTA_VAR / "esteira.db"))
+# Sessões e eventos do ADK (DatabaseSessionService), em arquivo separado.
+CAMINHO_SESSOES = Path(os.environ.get("ESTEIRA_SESSOES", PASTA_VAR / "sessoes.db"))
 API_HOST = os.environ.get("ESTEIRA_HOST", "127.0.0.1")
 API_PORTA = int(os.environ.get("ESTEIRA_PORTA", "8000"))

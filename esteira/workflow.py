@@ -27,7 +27,7 @@ from esteira import diretorio
 from esteira.agente import PedidoExtraido, criar_agente_extrator, montar_entrada
 from esteira.politica import Acesso, calcular_acessos
 from esteira.sistemas import operacoes
-from esteira.sistemas.base import ClienteNimbus
+from esteira.sistemas.base import ClienteNimbus, Resultado
 from esteira.validacao import PedidoValidado, validar
 
 logger = logging.getLogger("esteira.workflow")
@@ -37,6 +37,11 @@ SISTEMAS = ("email", "github", "chat", "nuvem")
 # Segunda camada de retentativa, por cima da retentativa de cada chamada HTTP.
 # Repetir um nó inteiro é seguro porque toda operação nos sistemas é idempotente.
 RETENTATIVA_NO = RetryConfig(max_attempts=3, initial_delay=1.0, max_delay=5.0, jitter=0.0)
+
+
+def _chave(resultado: Resultado) -> str:
+    """Identificação do acesso no contrato da API: "sistema:recurso"."""
+    return f"{resultado.sistema}:{resultado.recurso}"
 
 
 def _texto_de(valor: Any) -> str:
@@ -118,6 +123,8 @@ def _no_provisionar(sistema: str):
         nao_sensiveis = [a for a in acessos if not a.sensivel]
         async with ClienteNimbus() as cliente:
             resultados = await operacoes.provisionar(cliente, sistema, nao_sensiveis, pedido.email, ctx.session.id)
+        # Chave própria por ramo: ramos paralelos não disputam a mesma chave de estado.
+        ctx.state[f"criados_{sistema}"] = [_chave(r) for r in resultados]
         return {"sistema": sistema, "resultados": [r.model_dump() for r in resultados]}
 
     return node(provisionar, name=f"prov_{sistema}", retry_config=RETENTATIVA_NO)
@@ -173,6 +180,7 @@ async def prov_sensiveis(ctx: Context, node_input: Any) -> dict:
         grupos = [operacoes.provisionar(cliente, s, sensiveis, pedido.email, ctx.session.id) for s in SISTEMAS]
         for lista in await asyncio.gather(*grupos):
             resultados.extend(lista)
+    ctx.state["criados_sensiveis"] = [_chave(r) for r in resultados]
     return {"sistema": "sensiveis", "decisao": "aprovado", "resultados": [r.model_dump() for r in resultados]}
 
 
@@ -184,6 +192,7 @@ def concluir_admissao(ctx: Context, node_input: dict) -> dict:
         if isinstance(saida, dict)
         for r in saida.get("resultados", [])
     ]
+    ctx.state["concluido"] = True
     return {
         "pedido": ctx.state["pedido"],
         "decisao_gestor": ctx.state.get("decisao_gestor"),
@@ -203,10 +212,11 @@ def planejar_revogacao(node_input: dict) -> dict:
 
 
 def _no_revogar(sistema: str):
-    async def revogar(node_input: dict) -> dict:
+    async def revogar(ctx: Context, node_input: dict) -> dict:
         pedido = PedidoValidado.model_validate(node_input["pedido"])
         async with ClienteNimbus() as cliente:
             resultados = await operacoes.revogar(cliente, sistema, pedido.email)
+        ctx.state[f"revogados_{sistema}"] = [_chave(r) for r in resultados]
         return {"sistema": sistema, "resultados": [r.model_dump() for r in resultados]}
 
     return node(revogar, name=f"rev_{sistema}", retry_config=RETENTATIVA_NO)
@@ -220,6 +230,7 @@ def concluir_desligamento(ctx: Context, node_input: dict) -> dict:
         if isinstance(saida, dict)
         for r in saida.get("resultados", [])
     ]
+    ctx.state["concluido"] = True
     return {"pedido": ctx.state["pedido"], "criados": [], "revogados": revogados}
 
 
