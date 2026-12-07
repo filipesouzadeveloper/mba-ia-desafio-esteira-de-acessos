@@ -1,0 +1,191 @@
+"""Grafo do workflow da esteira (Google ADK 2 `Workflow`).
+
+    START → preparar → extrair (LlmAgent) → validar ─┬─ faltante    → perguntar_rh → (volta a) preparar
+                                                     ├─ admissao    → calcular_acessos ─┬→ prov_email  ─┐
+                                                     │                                 ├→ prov_github ─┼→ juntar_admissao → concluir_admissao
+                                                     │                                 ├→ prov_chat   ─┤
+                                                     │                                 └→ prov_nuvem  ─┘
+                                                     └─ desligamento → planejar_revogacao ─┬→ rev_email/rev_github/rev_chat/rev_nuvem
+                                                                                          └→ juntar_desligamento → concluir_desligamento
+
+Só `extrair` usa o modelo. Todos os outros nós são código: o roteamento, a
+conferência no diretório (MCP), a política (Garantia 1), as chamadas
+idempotentes aos sistemas (Garantia 3) e a junção dos ramos paralelos (Garantias 4 e 5).
+"""
+
+import logging
+from typing import Any
+
+from google.adk import Context, Event
+from google.adk.events import RequestInput
+from google.adk.workflow import START, JoinNode, RetryConfig, Workflow, node
+from google.genai import types
+
+from esteira import diretorio
+from esteira.agente import PedidoExtraido, criar_agente_extrator, montar_entrada
+from esteira.politica import Acesso, calcular_acessos
+from esteira.sistemas import operacoes
+from esteira.sistemas.base import ClienteNimbus
+from esteira.validacao import PedidoValidado, validar
+
+logger = logging.getLogger("esteira.workflow")
+
+SISTEMAS = ("email", "github", "chat", "nuvem")
+
+# Segunda camada de retentativa, por cima da retentativa de cada chamada HTTP.
+# Repetir um nó inteiro é seguro porque toda operação nos sistemas é idempotente.
+RETENTATIVA_NO = RetryConfig(max_attempts=3, initial_delay=1.0, max_delay=5.0, jitter=0.0)
+
+
+def _texto_de(valor: Any) -> str:
+    """Extrai texto da mensagem inicial (Content) ou de uma resposta do RH ({"texto": ...})."""
+    if isinstance(valor, types.Content):
+        return "".join(p.text or "" for p in valor.parts or [])
+    if isinstance(valor, dict):
+        if "parts" in valor:
+            return "".join(p.get("text") or "" for p in valor.get("parts") or [])
+        return str(valor.get("texto", ""))
+    return str(valor or "")
+
+
+# ---------------------------------------------------------------------------
+# Leitura do pedido e perguntas ao RH
+# ---------------------------------------------------------------------------
+
+
+@node
+async def preparar(ctx: Context, node_input: Any) -> str:
+    """Guarda o texto do RH (e cada resposta a uma pergunta) e monta a entrada do agente.
+
+    O catálogo de times, cargos e níveis vem do diretório, pelo MCP.
+    """
+    if "texto_original" not in ctx.state:
+        ctx.state["texto_original"] = _texto_de(node_input)
+        ctx.state["historico"] = []
+    else:
+        historico = list(ctx.state.get("historico", []))
+        historico.append({"pergunta": ctx.state.get("pergunta_pendente", ""), "resposta": _texto_de(node_input)})
+        ctx.state["historico"] = historico
+        ctx.state["pergunta_pendente"] = None
+
+    times = await diretorio.listar_times()
+    cargos, niveis = await diretorio.listar_cargos()
+    return montar_entrada(ctx.state["texto_original"], ctx.state["historico"], times, cargos, niveis)
+
+
+@node
+async def validar_pedido(ctx: Context, node_input: dict) -> Event:
+    """Confere o pedido extraído no diretório (MCP) e escolhe a rota."""
+    extraido = PedidoExtraido.model_validate(node_input)
+    ctx.state["pedido_extraido"] = extraido.model_dump()
+    resultado = await validar(extraido)
+    if resultado.pedido is None:
+        ctx.state["pergunta_pendente"] = resultado.pergunta
+        return Event(output={"pergunta": resultado.pergunta}, route="faltante")
+    ctx.state["pedido"] = resultado.pedido.model_dump()
+    return Event(output=resultado.pedido.model_dump(), route=resultado.pedido.tipo)
+
+
+@node
+async def perguntar_rh(node_input: dict):
+    """Pausa o fluxo e pergunta ao RH. A resposta vira a saída deste nó e volta a `preparar`."""
+    yield RequestInput(
+        message=node_input["pergunta"],
+        payload={"tipo": "dado_faltante", "mensagem": node_input["pergunta"]},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Admissão: política em código e provisionamento paralelo
+# ---------------------------------------------------------------------------
+
+
+@node
+def calcular_acessos_pedido(node_input: dict) -> dict:
+    """Garantia 1: a lista de acessos sai da política, em código, a partir do time e do nível."""
+    pedido = PedidoValidado.model_validate(node_input)
+    assert pedido.time and pedido.nivel
+    acessos = calcular_acessos(pedido.time, pedido.nivel, pedido.email)
+    return {"pedido": pedido.model_dump(), "acessos": [a.model_dump() for a in acessos]}
+
+
+def _no_provisionar(sistema: str):
+    async def provisionar(ctx: Context, node_input: dict) -> dict:
+        pedido = PedidoValidado.model_validate(node_input["pedido"])
+        acessos = [Acesso.model_validate(a) for a in node_input["acessos"]]
+        nao_sensiveis = [a for a in acessos if not a.sensivel]
+        async with ClienteNimbus() as cliente:
+            resultados = await operacoes.provisionar(cliente, sistema, nao_sensiveis, pedido.email, ctx.session.id)
+        return {"sistema": sistema, "resultados": [r.model_dump() for r in resultados]}
+
+    return node(provisionar, name=f"prov_{sistema}", retry_config=RETENTATIVA_NO)
+
+
+@node
+def concluir_admissao(ctx: Context, node_input: dict) -> dict:
+    criados = [
+        f"{r['sistema']}:{r['recurso']}"
+        for saida in node_input.values()
+        if isinstance(saida, dict)
+        for r in saida.get("resultados", [])
+    ]
+    return {"pedido": ctx.state["pedido"], "criados": criados, "revogados": []}
+
+
+# ---------------------------------------------------------------------------
+# Desligamento: revogação paralela nos quatro sistemas
+# ---------------------------------------------------------------------------
+
+
+@node
+def planejar_revogacao(node_input: dict) -> dict:
+    return {"pedido": node_input}
+
+
+def _no_revogar(sistema: str):
+    async def revogar(node_input: dict) -> dict:
+        pedido = PedidoValidado.model_validate(node_input["pedido"])
+        async with ClienteNimbus() as cliente:
+            resultados = await operacoes.revogar(cliente, sistema, pedido.email)
+        return {"sistema": sistema, "resultados": [r.model_dump() for r in resultados]}
+
+    return node(revogar, name=f"rev_{sistema}", retry_config=RETENTATIVA_NO)
+
+
+@node
+def concluir_desligamento(ctx: Context, node_input: dict) -> dict:
+    revogados = [
+        f"{r['sistema']}:{r['recurso']}"
+        for saida in node_input.values()
+        if isinstance(saida, dict)
+        for r in saida.get("resultados", [])
+    ]
+    return {"pedido": ctx.state["pedido"], "criados": [], "revogados": revogados}
+
+
+# ---------------------------------------------------------------------------
+# Montagem do grafo
+# ---------------------------------------------------------------------------
+
+
+def criar_workflow() -> Workflow:
+    extrair = criar_agente_extrator("extrair")
+    provisionamentos = tuple(_no_provisionar(s) for s in SISTEMAS)
+    revogacoes = tuple(_no_revogar(s) for s in SISTEMAS)
+    return Workflow(
+        name="esteira_de_acessos",
+        edges=[
+            (START, preparar, extrair, validar_pedido),
+            (
+                validar_pedido,
+                {
+                    "faltante": perguntar_rh,
+                    "admissao": calcular_acessos_pedido,
+                    "desligamento": planejar_revogacao,
+                },
+            ),
+            (perguntar_rh, preparar),
+            (calcular_acessos_pedido, provisionamentos, JoinNode(name="juntar_admissao"), concluir_admissao),
+            (planejar_revogacao, revogacoes, JoinNode(name="juntar_desligamento"), concluir_desligamento),
+        ],
+    )
