@@ -12,8 +12,8 @@ load_dotenv(RAIZ / ".env")
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-NIMBUS_SISTEMAS_URL = os.environ.get("NIMBUS_SISTEMAS_URL", "http://localhost:8100").rstrip("/")
-NIMBUS_DIRETORIO_URL = os.environ.get("NIMBUS_DIRETORIO_URL", "http://localhost:8765/mcp")
+NIMBUS_SISTEMAS_URL = os.environ.get("NIMBUS_SISTEMAS_URL", "http://127.0.0.1:8100").rstrip("/")
+NIMBUS_DIRETORIO_URL = os.environ.get("NIMBUS_DIRETORIO_URL", "http://127.0.0.1:8765/mcp")
 CAMINHO_POLITICA = RAIZ / "dados" / "politica.json"
 PASTA_VAR = RAIZ / "var"
 CAMINHO_BANCO = Path(os.environ.get("ESTEIRA_BANCO", PASTA_VAR / "esteira.db"))
