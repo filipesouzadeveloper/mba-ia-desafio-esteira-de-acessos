@@ -80,17 +80,19 @@ START → preparar → extrair (LlmAgent) → validar_pedido ─┬─ "faltante
 
 ### Escolha do modelo
 
-O modelo vem de `GEMINI_MODEL` no `.env` (padrão: `gemini-2.5-flash`). Medimos com
+O modelo vem de `GEMINI_MODEL` no `.env` (padrão: **`gemini-3.5-flash`**). Medimos com
 [`scripts/medir_latencia.py`](scripts/medir_latencia.py), usando as frases do fluxo do avaliador:
 
-| Modelo | Latência por chamada | Extração |
-|---|---|---|
-| `gemini-2.5-flash` | ~1 s | correta |
-| `gemini-3.5-flash` | 3 a 5 s | correta |
-| `gemini-3.5-flash-lite` | ~1 s | correta (desaconselhado como principal: modelos menores trocam cargo e nível) |
+| Modelo | Latência por chamada | Extração | Uso |
+|---|---|---|---|
+| `gemini-3.5-flash` | 3 a 5 s | correta | **padrão**; fluxo do avaliador (passos 1 a 11) validado com ele |
+| `gemini-2.5-flash` | ~1 s | correta | usado no desenvolvimento; fluxo completo também validado |
+| `gemini-3.5-flash-lite` | ~1 s | correta | desaconselhado como principal: modelos menores trocam cargo e nível |
 
-Sugestão: desenvolver com um modelo e validar com outro (por exemplo `gemini-3.5-flash`), porque a
-cota gratuita é diária e por modelo. O fluxo completo do avaliador faz cerca de 12 chamadas ao modelo.
+Escolhemos o `gemini-3.5-flash` como padrão por ser o mais capaz entre os que acertaram tudo e por ter
+uma cota separada da que foi usada no desenvolvimento (a cota gratuita é diária e por modelo). Com ele,
+cada pedido leva de 4 a 10 s na API. O fluxo completo do avaliador faz cerca de 12 chamadas ao modelo.
+Para trocar, basta mudar `GEMINI_MODEL` no `.env`.
 
 ---
 
@@ -201,7 +203,7 @@ cp .env.example .env
 | Variável | Obrigatória | Padrão | Uso |
 |---|---|---|---|
 | `GOOGLE_API_KEY` | sim | — | Chave do Google AI Studio |
-| `GEMINI_MODEL` | não | `gemini-2.5-flash` | Modelo do agente extrator |
+| `GEMINI_MODEL` | não | `gemini-3.5-flash` | Modelo do agente extrator |
 | `NIMBUS_SISTEMAS_URL` | não | `http://127.0.0.1:8100` | Sistemas simulados |
 | `NIMBUS_DIRETORIO_URL` | não | `http://127.0.0.1:8765/mcp` | Diretório (MCP) |
 

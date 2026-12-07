@@ -11,7 +11,7 @@ load_dotenv(RAIZ / ".env")
 # O ADK/google-genai usa a chave do Google AI Studio, e não o Vertex AI.
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 NIMBUS_SISTEMAS_URL = os.environ.get("NIMBUS_SISTEMAS_URL", "http://127.0.0.1:8100").rstrip("/")
 NIMBUS_DIRETORIO_URL = os.environ.get("NIMBUS_DIRETORIO_URL", "http://127.0.0.1:8765/mcp")
 CAMINHO_POLITICA = RAIZ / "dados" / "politica.json"
