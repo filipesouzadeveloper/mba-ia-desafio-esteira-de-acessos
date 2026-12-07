@@ -23,7 +23,7 @@ from google.adk.events import RequestInput
 from google.adk.workflow import START, JoinNode, RetryConfig, Workflow, node
 from google.genai import types
 
-from esteira import diretorio
+from esteira import auditoria, diretorio
 from esteira.agente import PedidoExtraido, criar_agente_extrator, montar_entrada
 from esteira.politica import Acesso, calcular_acessos
 from esteira.sistemas import operacoes
@@ -86,6 +86,16 @@ async def validar_pedido(ctx: Context, node_input: dict) -> Event:
     extraido = PedidoExtraido.model_validate(node_input)
     ctx.state["pedido_extraido"] = extraido.model_dump()
     resultado = await validar(extraido)
+    # Registro explícito: a saída do agente não chega ao plugin como saída de nó.
+    auditoria.registrar(
+        ctx.session.id,
+        "pedido_estruturado",
+        {
+            "extraido_pelo_agente": extraido.model_dump(),
+            "validado_no_diretorio": resultado.pedido.model_dump() if resultado.pedido else None,
+            "pergunta_ao_rh": resultado.pergunta,
+        },
+    )
     if resultado.pedido is None:
         ctx.state["pergunta_pendente"] = resultado.pergunta
         return Event(output={"pergunta": resultado.pergunta}, route="faltante")
@@ -121,7 +131,7 @@ def _no_provisionar(sistema: str):
         pedido = PedidoValidado.model_validate(node_input["pedido"])
         acessos = [Acesso.model_validate(a) for a in node_input["acessos"]]
         nao_sensiveis = [a for a in acessos if not a.sensivel]
-        async with ClienteNimbus() as cliente:
+        async with ClienteNimbus(observador=auditoria.observador_de(ctx.session.id)) as cliente:
             resultados = await operacoes.provisionar(cliente, sistema, nao_sensiveis, pedido.email, ctx.session.id)
         # Chave própria por ramo: ramos paralelos não disputam a mesma chave de estado.
         ctx.state[f"criados_{sistema}"] = [_chave(r) for r in resultados]
@@ -169,6 +179,13 @@ async def prov_sensiveis(ctx: Context, node_input: Any) -> dict:
     if aprovado is None:
         return {"sistema": "sensiveis", "decisao": None, "resultados": []}
     ctx.state["decisao_gestor"] = "aprovado" if aprovado is True else "recusado"
+    pedido_gestor = ctx.state["pedido"].get("gestor")
+    auditoria.registrar(
+        ctx.session.id,
+        "decisao_gestor",
+        {"decisao": ctx.state["decisao_gestor"], "gestor": pedido_gestor},
+        chave="decisao_gestor",
+    )
     if aprovado is not True:
         return {"sistema": "sensiveis", "decisao": "recusado", "resultados": []}
 
@@ -176,7 +193,7 @@ async def prov_sensiveis(ctx: Context, node_input: Any) -> dict:
     assert pedido.time and pedido.nivel
     sensiveis = [a for a in calcular_acessos(pedido.time, pedido.nivel, pedido.email) if a.sensivel]
     resultados = []
-    async with ClienteNimbus() as cliente:
+    async with ClienteNimbus(observador=auditoria.observador_de(ctx.session.id)) as cliente:
         grupos = [operacoes.provisionar(cliente, s, sensiveis, pedido.email, ctx.session.id) for s in SISTEMAS]
         for lista in await asyncio.gather(*grupos):
             resultados.extend(lista)
@@ -214,7 +231,7 @@ def planejar_revogacao(node_input: dict) -> dict:
 def _no_revogar(sistema: str):
     async def revogar(ctx: Context, node_input: dict) -> dict:
         pedido = PedidoValidado.model_validate(node_input["pedido"])
-        async with ClienteNimbus() as cliente:
+        async with ClienteNimbus(observador=auditoria.observador_de(ctx.session.id)) as cliente:
             resultados = await operacoes.revogar(cliente, sistema, pedido.email)
         ctx.state[f"revogados_{sistema}"] = [_chave(r) for r in resultados]
         return {"sistema": sistema, "resultados": [r.model_dump() for r in resultados]}

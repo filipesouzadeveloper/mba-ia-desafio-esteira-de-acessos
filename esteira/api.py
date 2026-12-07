@@ -3,7 +3,7 @@
     POST /pedidos                          201  abre um pedido
     POST /pedidos/{pedido_id}/respostas    200  responde a pendência (409 se ela não existe)
     GET  /pedidos/{pedido_id}              200  consulta o pedido
-    GET  /pedidos/{pedido_id}/trilha       200  trilha de auditoria (F7)
+    GET  /pedidos/{pedido_id}/trilha       200  trilha de auditoria, em ordem
 
 As rotas com {pedido_id} respondem 404 quando o pedido não existe. As chamadas
 que rodam o workflow só devolvem quando o pedido conclui ou pausa esperando
@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from esteira import config
+from esteira import auditoria, config
 from esteira.execucao import Esteira, PedidoNaoEncontrado, PendenciaInexistente, RespostaInvalida
 
 logger = logging.getLogger("esteira.api")
@@ -75,6 +75,15 @@ async def consultar_pedido(pedido_id: str) -> Any:
         return _esteira().consultar(pedido_id)
     except PedidoNaoEncontrado:
         return _erro(404, "pedido não encontrado")
+
+
+@app.get("/pedidos/{pedido_id}/trilha")
+async def consultar_trilha(pedido_id: str) -> Any:
+    try:
+        _esteira().consultar(pedido_id)
+    except PedidoNaoEncontrado:
+        return _erro(404, "pedido não encontrado")
+    return auditoria.listar(pedido_id)
 
 
 def main() -> None:

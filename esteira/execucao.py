@@ -18,7 +18,7 @@ from google.adk.runners import Runner
 from google.adk.sessions import DatabaseSessionService, Session
 from google.genai import types
 
-from esteira import config, repositorio
+from esteira import auditoria, config, repositorio
 from esteira.workflow import SISTEMAS, criar_workflow
 
 logger = logging.getLogger("esteira.execucao")
@@ -44,11 +44,12 @@ class Esteira:
     def __init__(self, plugins: list[Any] | None = None) -> None:
         config.PASTA_VAR.mkdir(parents=True, exist_ok=True)
         repositorio.iniciar()
+        auditoria.iniciar()
         self.sessoes = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{config.CAMINHO_SESSOES.as_posix()}")
         self.app = App(
             name=NOME_APP,
             root_agent=criar_workflow(),
-            plugins=plugins or [],
+            plugins=plugins if plugins is not None else [auditoria.AuditoriaPlugin()],
             resumability_config=ResumabilityConfig(is_resumable=True),
         )
         self.runner = Runner(app=self.app, session_service=self.sessoes)
@@ -65,6 +66,7 @@ class Esteira:
         async with self._trava:
             await self.sessoes.create_session(app_name=NOME_APP, user_id=USUARIO, session_id=pedido_id)
             repositorio.criar(pedido_id, texto)
+            auditoria.registrar(pedido_id, "pedido_recebido", {"texto": texto})
             mensagem = types.Content(role="user", parts=[types.Part(text=texto)])
             await self._rodar(pedido_id, mensagem)
         return self.consultar(pedido_id)
@@ -80,6 +82,10 @@ class Esteira:
             valor = _validar_resposta(pendencia["tipo"], resposta)
             if not repositorio.fechar_pendencia(pedido_id, pendencia_id):
                 raise PendenciaInexistente(pendencia_id)
+            etapa = "resposta_gestor" if pendencia["tipo"] == "aprovacao" else "resposta_rh"
+            auditoria.registrar(
+                pedido_id, etapa, {"pendencia_id": pendencia_id, "pergunta": pendencia.get("mensagem"), "resposta": valor}
+            )
             mensagem = types.Content(
                 role="user",
                 parts=[
@@ -114,6 +120,12 @@ class Esteira:
         sessao = await self.sessoes.get_session(app_name=NOME_APP, user_id=USUARIO, session_id=pedido_id)
         assert sessao is not None
         self._gravar_retrato(pedido_id, sessao, falhou)
+        atual = repositorio.obter(pedido_id) or {}
+        auditoria.registrar(
+            pedido_id,
+            "situacao",
+            {"situacao": atual.get("situacao"), "pendencia": atual.get("pendencia"), "acessos": atual.get("acessos")},
+        )
 
     def _gravar_retrato(self, pedido_id: str, sessao: Session, falhou: bool) -> None:
         estado = sessao.state

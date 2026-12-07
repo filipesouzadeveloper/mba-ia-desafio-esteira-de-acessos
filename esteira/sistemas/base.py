@@ -89,15 +89,22 @@ class ClienteNimbus:
         try:
             resposta = await self._http.request(metodo, caminho, **kwargs)
         except httpx.TransportError as erro:
-            await self._observar(sistema, metodo, caminho, tentativa, None, f"erro de rede: {erro!r}")
+            await self._observar(sistema, metodo, caminho, tentativa, kwargs, None, f"erro de rede: {erro!r}")
             raise FalhaTransitoria(f"{sistema} {metodo} {caminho}: {erro!r}") from erro
-        await self._observar(sistema, metodo, caminho, tentativa, resposta.status_code, resposta.text[:300])
+        await self._observar(sistema, metodo, caminho, tentativa, kwargs, resposta.status_code, resposta.text[:300])
         if resposta.status_code in STATUS_TRANSITORIOS:
             raise FalhaTransitoria(f"{sistema} {metodo} {caminho}: status {resposta.status_code}")
         return resposta
 
     async def _observar(
-        self, sistema: str, metodo: str, caminho: str, tentativa: int, status: int | None, corpo: str
+        self,
+        sistema: str,
+        metodo: str,
+        caminho: str,
+        tentativa: int,
+        requisicao: dict[str, Any],
+        status: int | None,
+        corpo: str,
     ) -> None:
         nivel = logging.INFO if status is not None and status < 500 else logging.WARNING
         logger.log(nivel, "%s %s %s -> %s (tentativa %d)", sistema, metodo, caminho, status, tentativa)
@@ -108,6 +115,7 @@ class ClienteNimbus:
                     "metodo": metodo,
                     "caminho": caminho,
                     "tentativa": tentativa,
+                    "requisicao": {k: requisicao[k] for k in ("json", "params") if k in requisicao},
                     "status": status,
                     "resposta": corpo,
                 }
