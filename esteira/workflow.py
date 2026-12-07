@@ -4,7 +4,8 @@
                                                      ├─ admissao    → calcular_acessos ─┬→ prov_email  ─┐
                                                      │                                 ├→ prov_github ─┼→ juntar_admissao → concluir_admissao
                                                      │                                 ├→ prov_chat   ─┤
-                                                     │                                 └→ prov_nuvem  ─┘
+                                                     │                                 ├→ prov_nuvem  ─┤
+                                                     │                                 └→ aprovacao_gestor → prov_sensiveis ─┘
                                                      └─ desligamento → planejar_revogacao ─┬→ rev_email/rev_github/rev_chat/rev_nuvem
                                                                                           └→ juntar_desligamento → concluir_desligamento
 
@@ -13,6 +14,7 @@ conferência no diretório (MCP), a política (Garantia 1), as chamadas
 idempotentes aos sistemas (Garantia 3) e a junção dos ramos paralelos (Garantias 4 e 5).
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -122,6 +124,59 @@ def _no_provisionar(sistema: str):
 
 
 @node
+async def aprovacao_gestor(node_input: dict):
+    """Garantia 2: ramo paralelo que espera o gestor do time para os acessos sensíveis.
+
+    Roda ao lado dos quatro ramos de provisionamento. O `RequestInput` pausa só
+    este ramo: os não sensíveis continuam sendo criados enquanto a decisão não
+    chega. A pendência identifica o gestor (vindo do diretório) e lista os
+    sensíveis (vindos da política). Sem sensíveis, o ramo segue direto.
+    """
+    pedido = PedidoValidado.model_validate(node_input["pedido"])
+    sensiveis = [Acesso.model_validate(a) for a in node_input["acessos"] if a["sensivel"]]
+    if not sensiveis:
+        yield {"aprovado": None}
+        return
+    assert pedido.gestor is not None
+    acessos_txt = ", ".join(f"{a.recurso} ({a.sistema})" for a in sensiveis)
+    mensagem = f"{pedido.gestor.nome}, gestor(a) do time {pedido.time}, aprova os acessos sensíveis de {pedido.pessoa}: {acessos_txt}?"
+    yield RequestInput(
+        message=mensagem,
+        payload={
+            "tipo": "aprovacao",
+            "mensagem": mensagem,
+            "gestor": pedido.gestor.model_dump(),
+            "acessos_sensiveis": [a.chave for a in sensiveis],
+        },
+    )
+
+
+@node(retry_config=RETENTATIVA_NO)
+async def prov_sensiveis(ctx: Context, node_input: Any) -> dict:
+    """Cria os sensíveis SÓ se o gestor aprovou; recusa termina o ramo sem eles e sem erro.
+
+    A lista vem de novo da política (não da resposta), e os clientes são os
+    mesmos idempotentes dos outros ramos.
+    """
+    aprovado = node_input.get("aprovado") if isinstance(node_input, dict) else None
+    if aprovado is None:
+        return {"sistema": "sensiveis", "decisao": None, "resultados": []}
+    ctx.state["decisao_gestor"] = "aprovado" if aprovado is True else "recusado"
+    if aprovado is not True:
+        return {"sistema": "sensiveis", "decisao": "recusado", "resultados": []}
+
+    pedido = PedidoValidado.model_validate(ctx.state["pedido"])
+    assert pedido.time and pedido.nivel
+    sensiveis = [a for a in calcular_acessos(pedido.time, pedido.nivel, pedido.email) if a.sensivel]
+    resultados = []
+    async with ClienteNimbus() as cliente:
+        grupos = [operacoes.provisionar(cliente, s, sensiveis, pedido.email, ctx.session.id) for s in SISTEMAS]
+        for lista in await asyncio.gather(*grupos):
+            resultados.extend(lista)
+    return {"sistema": "sensiveis", "decisao": "aprovado", "resultados": [r.model_dump() for r in resultados]}
+
+
+@node
 def concluir_admissao(ctx: Context, node_input: dict) -> dict:
     criados = [
         f"{r['sistema']}:{r['recurso']}"
@@ -129,7 +184,12 @@ def concluir_admissao(ctx: Context, node_input: dict) -> dict:
         if isinstance(saida, dict)
         for r in saida.get("resultados", [])
     ]
-    return {"pedido": ctx.state["pedido"], "criados": criados, "revogados": []}
+    return {
+        "pedido": ctx.state["pedido"],
+        "decisao_gestor": ctx.state.get("decisao_gestor"),
+        "criados": criados,
+        "revogados": [],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +232,7 @@ def criar_workflow() -> Workflow:
     extrair = criar_agente_extrator("extrair")
     provisionamentos = tuple(_no_provisionar(s) for s in SISTEMAS)
     revogacoes = tuple(_no_revogar(s) for s in SISTEMAS)
+    juntar_admissao = JoinNode(name="juntar_admissao")
     return Workflow(
         name="esteira_de_acessos",
         edges=[
@@ -185,7 +246,10 @@ def criar_workflow() -> Workflow:
                 },
             ),
             (perguntar_rh, preparar),
-            (calcular_acessos_pedido, provisionamentos, JoinNode(name="juntar_admissao"), concluir_admissao),
+            # Cinco ramos paralelos: quatro sistemas (não sensíveis) + aprovação do gestor.
+            (calcular_acessos_pedido, provisionamentos, juntar_admissao),
+            (calcular_acessos_pedido, aprovacao_gestor, prov_sensiveis, juntar_admissao),
+            (juntar_admissao, concluir_admissao),
             (planejar_revogacao, revogacoes, JoinNode(name="juntar_desligamento"), concluir_desligamento),
         ],
     )
